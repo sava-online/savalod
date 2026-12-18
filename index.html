@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>P2P Мессенджер + Голос + Экран</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, sans-serif; max-width: 1000px; margin: 0 auto; padding: 15px; background: #1a1a2e; color: #eee; }
+  h1 { font-size: 1.4em; }
+  button { padding: 8px 14px; border-radius: 8px; border: none; font-size: 0.95em; cursor: pointer; background: #e94560; color: white; }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  button.secondary { background: #0f3460; }
+  button.active { background: #16a34a; }
+  button.danger { background: #dc2626; }
+  input { padding: 10px 12px; border-radius: 8px; border: 1px solid #333; background: #16213e; color: #eee; font-size: 1em; }
+  #lobby { text-align: center; padding: 40px 0; }
+  #lobby input { width: 200px; margin-right: 8px; }
+  #chat { display: none; }
+  #room-info { padding: 10px; background: #16213e; border-radius: 8px; margin-bottom: 12px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  #room-info code { background: #0f3460; padding: 2px 8px; border-radius: 4px; font-size: 1.1em; }
+  #status { font-size: 0.9em; color: #888; }
+  
+  /* Видео-панель */
+  #video-panel { display: flex; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+  .video-card { position: relative; flex: 1 1 300px; max-width: 100%; background: #000; border-radius: 10px; overflow: hidden; }
+  .video-card video { width: 100%; display: block; max-height: 300px; background: #000; }
+  .video-card .label { position: absolute; top: 6px; left: 8px; background: rgba(0,0,0,0.6); padding: 2px 8px; border-radius: 6px; font-size: 0.8em; }
+  .video-card .speaking { position: absolute; top: 6px; right: 8px; background: #16a34a; padding: 2px 8px; border-radius: 6px; font-size: 0.8em; display: none; }
+  .video-card.speaking .speaking { display: block; }
+  
+  /* Медиа-кнопки */
+  #media-controls { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+  
+  /* Чат */
+  #messages { height: 280px; overflow-y: auto; border: 1px solid #333; padding: 10px; margin-bottom: 10px; background: #16213e; border-radius: 8px; }
+  .msg { margin: 5px 0; padding: 8px 12px; border-radius: 12px; max-width: 80%; word-break: break-word; }
+  .msg.self { background: #0f3460; margin-left: auto; }
+  .msg.other { background: #533483; }
+  .msg.system { background: transparent; color: #888; text-align: center; font-size: 0.85em; }
+  #input-row { display: flex; gap: 8px; }
+  #input-row input { flex: 1; }
+</style>
+</head>
+<body>
+<h1>🔐 P2P Мессенджер + Голос + Экран</h1>
+
+<div id="lobby">
+  <button id="create-btn">Создать комнату</button>
+  <div style="margin-top: 15px;">
+    <input id="join-code" placeholder="6-значный код" maxlength="6" inputmode="numeric">
+    <button id="join-btn" class="secondary">Войти</button>
+  </div>
+</div>
+
+<div id="chat">
+  <div id="room-info">
+    <span>Код: <code id="room-code-display"></code></span>
+    <button id="copy-link-btn" class="secondary" style="font-size:0.85em;">Копировать ссылку</button>
+    <span id="status">Участников: 1/3</span>
+  </div>
+
+  <div id="video-panel"></div>
+
+  <div id="media-controls">
+    <button id="mic-btn" class="secondary">🎤 Включить микрофон</button>
+    <button id="mute-btn" class="secondary" disabled>🔇 Заглушить</button>
+    <button id="screen-btn" class="secondary">🖥️ Показать экран</button>
+  </div>
+
+  <div id="messages"></div>
+  <div id="input-row">
+    <input id="msg-input" placeholder="Сообщение..." disabled>
+    <button id="send-btn" disabled>Отправить</button>
+  </div>
+</div>
+
+<script type="module">
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js';
+import { getDatabase, ref, set, get, onValue, remove, onDisconnect, serverTimestamp }
+  from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js';
+
+const firebaseConfig = {
+  apiKey: "AIzaSyC9rKXKdnooeJlN8e8_ydbakgEs8ybs60o",
+  authDomain: "savcompay.firebaseapp.com",
+  databaseURL: "https://savcompay-default-rtdb.europe-west1.firebasedatabase.app",
+  projectId: "savcompay",
+  storageBucket: "savcompay.firebasestorage.app",
+  messagingSenderId: "323188285385",
+  appId: "1:323188285385:web:d5c2e68347a660cf7a1218"
+};
+
+const app = initializeApp(firebaseConfig);
+const db = getDatabase(app);
+
+const ICE_SERVERS = {
+  iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+};
+
+let roomId = null;
+let myId = Math.random().toString(36).slice(2, 10);
+let peers = new Map(); // peerId -> { pc, dc, audioEl, videoEl, audioCtx, analyser }
+let localAudioStream = null;
+let localScreenStream = null;
+let micEnabled = false;
+let micMuted = false;
+let screenSharing = false;
+let activeSharer = null; // peerId того, кто шарит
+
+// ===== UI =====
+const lobby = document.getElementById('lobby');
+const chat = document.getElementById('chat');
+const messagesEl = document.getElementById('messages');
+const msgInput = document.getElementById('msg-input');
+const sendBtn = document.getElementById('send-btn');
+const statusEl = document.getElementById('status');
+const videoPanel = document.getElementById('video-panel');
+const micBtn = document.getElementById('mic-btn');
+const muteBtn = document.getElementById('mute-btn');
+const screenBtn = document.getElementById('screen-btn');
+
+function addSystemMsg(text) {
+  const div = document.createElement('div');
+  div.className = 'msg system';
+  div.textContent = text;
+  messagesEl.appendChild(div);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+function addMsg(text, isSelf, fromId) {
+  const div = document.createElement('div');
+  div.className = `msg ${isSelf ? 'self' : 'other'}`;
+  div.textContent = isSelf ? text : `${fromId?.slice(0,4) || '?'}: ${text}`;
+  messagesEl.appendChild(div);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+function updateStatus() {
+  const count = peers.size + 1;
+  statusEl.textContent = `Участников: ${count}/3`;
+  const full = count >= 3;
+  msgInput.disabled = full;
+  sendBtn.disabled = full;
+}
+
+// ===== Видео-панель =====
+function createVideoCard(id, label, muted) {
+  const card = document.createElement('div');
+  card.className = 'video-card';
+  card.id = `vcard-${id}`;
+  card.innerHTML = `
+    <video id="v-${id}" autoplay playsinline ${muted ? 'muted' : ''}></video>
+    <div class="label">${label}</div>
+    <div class="speaking">🎤</div>
+  `;
+  videoPanel.appendChild(card);
+  return card.querySelector('video');
+}
+
+function removeVideoCard(id) {
+  const card = document.getElementById(`vcard-${id}`);
+  if (card) card.remove();
+}
+
+function updateVideoPanel() {
+  // Локальный экран
+  let localCard = document.getElementById('vcard-local');
+  if (localScreenStream && !localCard) {
+    const video = createVideoCard('local', 'Вы (экран)', true);
+    video.srcObject = localScreenStream;
+  } else if (!localScreenStream && localCard) {
+    removeVideoCard('local');
+  }
+  // Удалённые экраны
+  for (const [pid, peer] of peers) {
+    const card = document.getElementById(`vcard-${pid}`);
+    if (peer.remoteScreenStream && !card) {
+      const video = createVideoCard(pid, `Экран ${pid.slice(0,4)}`, false);
+      video.srcObject = peer.remoteScreenStream;
+    }
+  }
+}
+
+// ===== Создание комнаты =====
+document.getElementById('create-btn').onclick = async () => {
+  const code = String(Math.floor(100000 + Math.random() * 900000));
+  const roomRef = ref(db, `rooms/${code}`);
+  await set(roomRef, {
+    createdAt: serverTimestamp(),
+    members: { [myId]: true }
+  });
+  enterRoom(code);
+};
+
+// ===== Вход =====
+document.getElementById('join-btn').onclick = async () => {
+  const code = document.getElementById('join-code').value.trim();
+  if (!/^\d{6}$/.test(code)) return alert('Код должен быть 6-значным');
+
+  const roomRef = ref(db, `rooms/${code}`);
+  const snap = await get(roomRef);
+  if (!snap.exists()) return alert('Комната не найдена');
+
+  const members = snap.val().members || {};
+  if (Object.keys(members).length >= 3) return alert('Комната заполнена (макс. 3)');
+
+  await set(ref(db, `rooms/${code}/members/${myId}`), true);
+  enterRoom(code);
+};
+
+function enterRoom(code) {
+  roomId = code;
+  lobby.style.display = 'none';
+  chat.style.display = 'block';
+  document.getElementById('room-code-display').textContent = code;
+
+  const memberRef = ref(db, `rooms/${roomId}/members/${myId}`);
+  onDisconnect(memberRef).remove();
+
+  // Слушаем участников
+  const membersRef = ref(db, `rooms/${roomId}/members`);
+  onValue(membersRef, (snap) => {
+    const members = snap.val() || {};
+    const otherIds = Object.keys(members).filter(id => id !== myId);
+
+    for (const pid of otherIds) {
+      if (!peers.has(pid) && myId < pid) {
+        initiateConnection(pid);
+      }
+    }
+
+    for (const [pid, peer] of peers) {
+      if (!members[pid]) {
+        if (peer.pc) peer.pc.close();
+        removeVideoCard(pid);
+        peers.delete(pid);
+        if (activeSharer === pid) activeSharer = null;
+      }
+    }
+    updateStatus();
+  });
+
+  // Слушаем сигналы для нас
+  const signalRef = ref(db, `rooms/${roomId}/signals/${myId}`);
+  onValue(signalRef, (snap) => {
+    const data = snap.val();
+    if (!data) return;
+    for (const [key, msg] of Object.entries(data)) {
+      handleSignal(msg);
+      // Удаляем обработанный сигнал
+      remove(ref(db, `rooms/${roomId}/signals/${myId}/${key}`));
+    }
+  });
+
+  // Слушаем состояние шаринга
+  const shareRef = ref(db, `rooms/${roomId}/sharing`);
+  onValue(shareRef, (snap) => {
+    const data = snap.val() || {};
+    activeSharer = null;
+    for (const [pid, isSharing] of Object.entries(data)) {
+      if (isSharing && pid !== myId) activeSharer = pid;
+    }
+    updateScreenButton();
+  });
+}
+
+function updateScreenButton() {
+  if (screenSharing) {
+    screenBtn.textContent = '⏹️ Остановить экран';
+    screenBtn.className = 'danger';
+  } else if (activeSharer) {
+    screenBtn.textContent = `🖥️ ${activeSharer.slice(0,4)} показывает`;
+    screenBtn.disabled = true;
+    screenBtn.className = 'secondary';
+  } else {
+    screenBtn.textContent = '🖥️ Показать экран';
+    screenBtn.disabled = false;
+    screenBtn.className = 'secondary';
+  }
+}
+
+// ===== WebRTC =====
+async function initiateConnection(peerId) {
+  addSystemMsg(`Подключение к ${peerId.slice(0,4)}...`);
+  const pc = new RTCPeerConnection(ICE_SERVERS);
+  const dc = pc.createDataChannel('chat');
+  setupDataChannel(dc, peerId);
+  setupPeerConnection(pc, peerId);
+  peers.set(peerId, { pc, dc });
+
+  // Если у нас есть локальные треки — добавляем сразу
+  if (localAudioStream) {
+    localAudioStream.getTracks().forEach(t => pc.addTrack(t, localAudioStream));
+  }
+  if (localScreenStream) {
+    localScreenStream.getTracks().forEach(t => pc.addTrack(t, localScreenStream));
+  }
+
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  await sendSignal(peerId, { type: 'offer', sdp: pc.localDescription });
+}
+
+async function handleSignal(msg) {
+  const from = msg.from;
+  if (msg.type === 'offer') {
+    if (peers.has(from)) return;
+    const pc = new RTCPeerConnection(ICE_SERVERS);
+    const dc = pc.createDataChannel('chat');
+    setupDataChannel(dc, from);
+    setupPeerConnection(pc, from);
+    peers.set(from, { pc, dc });
+
+    if (localAudioStream) {
+      localAudioStream.getTracks().forEach(t => pc.addTrack(t, localAudioStream));
+    }
+    if (localScreenStream) {
+      localScreenStream.getTracks().forEach(t => pc.addTrack(t, localScreenStream));
+    }
+
+    await pc.setRemoteDescription(msg.sdp);
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    await sendSignal(from, { type: 'answer', sdp: pc.localDescription });
+  } else if (msg.type === 'answer') {
+    const peer = peers.get(from);
+    if (peer) await peer.pc.setRemoteDescription(msg.sdp);
+  } else if (msg.type === 'ice') {
+    const peer = peers.get(from);
+    if (peer && msg.candidate) {
+      try { await peer.pc.addIceCandidate(msg.candidate); } catch(e) {}
+    }
+  }
+}
+
+function setupPeerConnection(pc, peerId) {
+  pc.onicecandidate = (e) => {
+    if (e.candidate) sendSignal(peerId, { type: 'ice', candidate: e.candidate });
+  };
+  pc.ontrack = (event) => {
+    const peer = peers.get(peerId);
+    if (!peer) return;
+    const stream = event.streams[0];
+    const track = event.track;
+
+    if (track.kind === 'audio') {
+      // Аудио — просто воспроизводим
+      if (!peer.audioEl) {
+        peer.audioEl = new Audio();
+        peer.audioEl.autoplay = true;
+      }
+      peer.audioEl.srcObject = stream;
+      peer.audioEl.play().catch(() => {});
+      // Анализ громкости для индикатора "говорит"
+      try {
+        const ctx = new AudioContext();
+        const src = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 512;
+        src.connect(analyser);
+        peer.audioCtx = ctx;
+        peer.analyser = analyser;
+        monitorSpeaking(peerId, analyser);
+      } catch(e) {}
+    } else if (track.kind === 'video') {
+      peer.remoteScreenStream = stream;
+      updateVideoPanel();
+    }
+  };
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+      addSystemMsg(`Соединение с ${peerId.slice(0,4)} потеряно`);
+    }
+  };
+}
+
+function monitorSpeaking(peerId, analyser) {
+  const data = new Uint8Array(analyser.frequencyBinCount);
+  const check = () => {
+    const peer = peers.get(peerId);
+    if (!peer || !peer.analyser) return;
+    analyser.getByteFrequencyData(data);
+    let sum = 0;
+    for (let i = 0; i < data.length; i++) sum += data[i];
+    const avg = sum / data.length;
+    const card = document.getElementById(`vcard-${peerId}`);
+    if (card) {
+      if (avg > 15) card.classList.add('speaking');
+      else card.classList.remove('speaking');
+    }
+    requestAnimationFrame(check);
+  };
+  check();
+}
+
+function setupDataChannel(dc, peerId) {
+  dc.onopen = () => {
+    addSystemMsg(`✅ Подключён к ${peerId.slice(0,4)}`);
+    updateStatus();
+  };
+  dc.onmessage = (e) => {
+    try {
+      const data = JSON.parse(e.data);
+      if (data.type === 'chat') {
+        addMsg(data.text, false, peerId);
+      }
+    } catch {
+      addMsg(e.data, false, peerId);
+    }
+  };
+  dc.onclose = () => addSystemMsg(`Соединение с ${peerId.slice(0,4)} закрыто`);
+}
+
+async function sendSignal(toPeerId, payload) {
+  const signalRef = ref(db, `rooms/${roomId}/signals/${toPeerId}/${myId}_${Date.now()}_${Math.random().toString(36).slice(2,6)}`);
+  await set(signalRef, { ...payload, from: myId });
+}
+
+// ===== Чат =====
+function sendMessage() {
+  const text = msgInput.value.trim();
+  if (!text) return;
+  msgInput.value = '';
+  addMsg(text, true);
+
+  for (const [pid, peer] of peers) {
+    if (peer.dc && peer.dc.readyState === 'open') {
+      peer.dc.send(JSON.stringify({ type: 'chat', text }));
+    }
+  }
+}
+sendBtn.onclick = sendMessage;
+msgInput.addEventListener('keypress', (e) => { if (e.key === 'Enter') sendMessage(); });
+
+// ===== Микрофон =====
+micBtn.onclick = async () => {
+  if (micEnabled) {
+    // Выключаем микрофон
+    if (localAudioStream) {
+      localAudioStream.getTracks().forEach(t => t.stop());
+      localAudioStream = null;
+    }
+    for (const [pid, peer] of peers) {
+      peer.pc.getSenders().forEach(sender => {
+        if (sender.track && sender.track.kind === 'audio') {
+          peer.pc.removeTrack(sender);
+        }
+      });
+    }
+    micEnabled = false;
+    micMuted = false;
+    micBtn.textContent = '🎤 Включить микрофон';
+    micBtn.className = 'secondary';
+    muteBtn.disabled = true;
+    muteBtn.textContent = '🔇 Заглушить';
+    muteBtn.className = 'secondary';
+  } else {
+    try {
+      localAudioStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        video: false
+      });
+      for (const [pid, peer] of peers) {
+        localAudioStream.getTracks().forEach(t => peer.pc.addTrack(t, localAudioStream));
+      }
+      micEnabled = true;
+      micBtn.textContent = '🎤 Микрофон вкл';
+      micBtn.className = 'active';
+      muteBtn.disabled = false;
+    } catch (e) {
+      alert('Не удалось получить доступ к микрофону: ' + e.message);
+    }
+  }
+};
+
+muteBtn.onclick = () => {
+  if (!localAudioStream) return;
+  micMuted = !micMuted;
+  localAudioStream.getAudioTracks().forEach(t => { t.enabled = !micMuted; });
+  muteBtn.textContent = micMuted ? '🔊 Включить звук' : '🔇 Заглушить';
+  muteBtn.className = micMuted ? 'danger' : 'secondary';
+};
+
+// ===== Демонстрация экрана =====
+screenBtn.onclick = async () => {
+  if (screenSharing) {
+    stopScreenShare();
+  } else {
+    startScreenShare();
+  }
+};
+
+async function startScreenShare() {
+  try {
+    const stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { cursor: 'always', frameRate: 30 },
+      audio: false
+    });
+    localScreenStream = stream;
+    screenSharing = true;
+
+    // Добавляем треки во все peer connections
+    for (const [pid, peer] of peers) {
+      stream.getTracks().forEach(t => peer.pc.addTrack(t, stream));
+    }
+
+    // Помечаем в Firebase, что мы шарим
+    await set(ref(db, `rooms/${roomId}/sharing/${myId}`), true);
+
+    updateVideoPanel();
+    updateScreenButton();
+
+    // Обработка остановки через UI браузера
+    stream.getVideoTracks()[0].onended = () => stopScreenShare();
+  } catch (e) {
+    if (e.name !== 'NotAllowedError') {
+      alert('Не удалось начать демонстрацию: ' + e.message);
+    }
+  }
+}
+
+async function stopScreenShare() {
+  if (localScreenStream) {
+    localScreenStream.getTracks().forEach(t => t.stop());
+    localScreenStream = null;
+  }
+  screenSharing = false;
+
+  for (const [pid, peer] of peers) {
+    peer.pc.getSenders().forEach(sender => {
+      if (sender.track && sender.track.kind === 'video') {
+        peer.pc.removeTrack(sender);
+      }
+    });
+  }
+
+  await remove(ref(db, `rooms/${roomId}/sharing/${myId}`));
+  updateVideoPanel();
+  updateScreenButton();
+}
+
+// ===== Копирование ссылки =====
+document.getElementById('copy-link-btn').onclick = () => {
+  const url = `${location.origin}${location.pathname}#room=${roomId}`;
+  navigator.clipboard.writeText(url).then(() => addSystemMsg('Ссылка скопирована'));
+};
+
+// ===== Автовход по ссылке =====
+if (location.hash.startsWith('#room=')) {
+  const code = location.hash.slice(6);
+  if (/^\d{6}$/.test(code)) {
+    document.getElementById('join-code').value = code;
+  }
+}
+</script>
+</body>
+</html>
